@@ -8,7 +8,7 @@ description: 把任务交给 ChatGPT 桌面版里的 Codex 执行、实施、复
 把任务交给 ChatGPT 桌面版里的 Codex。桥接用 `codex exec` 在桌面版的 Codex 数据目录里建真实线程，线程会出现在 ChatGPT 应用「最近」列表，用户可以随时打开接手。同一个 Antigravity 会话加同一个工作目录固定绑定一个 Codex 线程，后续消息续接同一线程。
 
 ```sh
-/usr/bin/python3 -B /Users/neomei/Projects/Antigravity/antigravity2codex/codex_bridge.py <子命令>
+/usr/bin/python3 -B __BRIDGE__ <子命令>
 ```
 
 在用户的工作目录运行（`run_command` 的工作目录），或给 `send` 加 `--cd <绝对路径>`。桥接自动探测运行中的 ChatGPT 桌面版所用的 Codex 数据目录，探测不到时退回 `~/.codex`，结果见 `context`。

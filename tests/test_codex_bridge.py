@@ -135,6 +135,29 @@ class BridgeTest(unittest.TestCase):
         self.assertIn(str(note.resolve()), call["stdin"])
         self.assertIn(str(image.resolve()), call["argv"])
 
+    def test_chat_mode(self):
+        rule = self.tmp / "GEMINI.md"
+        rule.write_text("# Rules\n\n- keep me\n")
+        env = {"CODEX_BRIDGE_RULE_FILE": str(rule)}
+        self.assertEqual(self.run_bridge("mode", "status", **env).stdout.strip(), "antigravity")
+        enabled = self.run_bridge("mode", "enable", **env)
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.assertEqual(self.run_bridge("mode", **env).stdout.strip(), "codex")
+        other = self.run_bridge("mode", ANTIGRAVITY_CONVERSATION_ID="conv-2", **env)
+        self.assertEqual(other.stdout.strip(), "antigravity")
+        text = rule.read_text()
+        self.assertIn("- keep me", text)
+        self.assertEqual(text.count("CODEX_CHAT_MODE_START"), 1)
+        self.run_bridge("mode", "setup", **env)
+        self.assertEqual(rule.read_text(), text)
+        self.run_bridge("mode", "disable", **env)
+        self.assertEqual(self.run_bridge("mode", **env).stdout.strip(), "antigravity")
+        self.run_bridge("mode", "uninstall", **env)
+        self.assertNotIn("CODEX_CHAT_MODE", rule.read_text())
+        self.assertIn("- keep me", rule.read_text())
+        no_conv = self.run_bridge("mode", "enable", ANTIGRAVITY_CONVERSATION_ID="", **env)
+        self.assertEqual(no_conv.returncode, 1)
+
     def test_rejects_empty_body(self):
         result = self.run_bridge("send", body="  ")
         self.assertEqual(result.returncode, 1)

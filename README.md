@@ -4,10 +4,13 @@ Antigravity ⇄ Codex（ChatGPT 桌面版）双向协作。
 
 | 方向 | 入口 | 实现 |
 |---|---|---|
-| Codex → Antigravity | Codex 聊天里 `$antigravity …` | `~/Projects/ULprojects/ACCowork/bridge.py`（原有） |
-| Antigravity → Codex | Antigravity 里“发给 Codex …”/`$codex …` | 本仓库 `codex_bridge.py`（新增） |
+| Codex → Antigravity | Codex 聊天里 `$antigravity …` | 技能 `antigravity` + `~/Projects/ULprojects/ACCowork/bridge.py`（原有） |
+| Antigravity → Codex | Antigravity 里“发给 Codex …”/`$codex …` | 技能 `codex` + 本仓库 `codex_bridge.py`（新增） |
 
-两个方向共用同一个技能 `~/.agents/skills/antigravity`。技能按环境变量判定宿主：有 `ANTIGRAVITY_CONVERSATION_ID` 走 [to-codex.md](~/.agents/skills/antigravity/references/to-codex.md)，有 `CODEX_THREAD_ID` 走原 Codex→Antigravity 流程。
+两个技能按“发给谁”命名，各装在只有对应宿主会读的位置：
+
+- `antigravity`：`~/.agents/skills/antigravity`（Codex CLI 读取），ChatGPT 桌面版通过符号链接 `~/.config/openchamber/opencode-private/home/.agents/skills/antigravity` 读取。描述注明仅在 Codex 中使用（Antigravity 也会扫描 `~/.agents/skills`）。
+- `codex`：`~/.gemini/config/skills/codex`，只有 Antigravity 读取。源文件在本仓库 `skills/codex/SKILL.md`，修改后用 `./install.sh` 同步。
 
 ## Antigravity → Codex 怎么工作
 

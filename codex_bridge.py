@@ -328,22 +328,25 @@ def collect_attachments(paths):
     return files, images
 
 
-def build_prompt(body, attachments, sandbox, conversation):
+def build_prompt(body, attachments, sandbox, conversation, first=True, sandbox_changed=False):
     parts = [body.rstrip()]
     if attachments:
         listing = "\n".join(f"- {a['name']}：{a['path']}（{a['size']} 字节，SHA-256 {a['sha256']}）"
                             for a in attachments)
         parts.append("<Antigravity 附件>\n以下本机文件随消息提供，请实际读取内容，不要只凭文件名推断。\n"
                      f"{listing}\n</Antigravity 附件>")
-    parts.append(
-        "<Antigravity 交互约定>\n"
-        f"这条消息由本机 Antigravity 代理代表用户发来（Antigravity 会话 {conversation}），"
-        "通过非交互的 codex exec 运行，结果会转交回 Antigravity。本线程同时显示在 ChatGPT 桌面版，用户可随时接手。\n"
-        f"- 当前沙箱为 {sandbox}。审批请求会被自动拒绝，越权操作请改为在答复中说明需要的授权。\n"
-        "- 需要用户决定时，用普通文本列出问题、选项和背景，然后结束本轮，不要假设答案。\n"
-        "- 最终答复写清结论、实际改动的文件路径、验证结果和未解决事项，不要只回复“已完成”。\n"
-        "- 不要再把本任务转发回 Antigravity（不要调用 $antigravity），避免循环委托。\n"
-        "</Antigravity 交互约定>")
+    if first:
+        parts.append(
+            "<Antigravity 交互约定>\n"
+            f"本线程由 Antigravity 代理代表用户发起（会话 {conversation}），经非交互 codex exec 运行，"
+            "答复会转回 Antigravity，用户也可在 ChatGPT 中直接接手。"
+            f"沙箱 {sandbox}，审批请求会被自动拒绝，需要授权时在答复中说明。"
+            "需要用户决定时用文字列出问题和选项后结束本轮。"
+            "最终答复写清结论、改动文件、验证结果和未解决事项。"
+            "不要把任务再转交 Antigravity。\n"
+            "</Antigravity 交互约定>")
+    elif sandbox_changed:
+        parts.append(f"<Antigravity 备注>本轮沙箱改为 {sandbox}。</Antigravity 备注>")
     return "\n\n".join(parts) + "\n"
 
 
@@ -385,7 +388,8 @@ def cmd_send(args):
     sandbox = args.sandbox or ("read-only" if not thread else (session or {}).get("sandbox"))
     attachments, images = collect_attachments(args.attach)
     images += [str(Path(p).expanduser().resolve()) for p in args.image or []]
-    prompt = build_prompt(body, attachments, sandbox or "沿用该线程原设置", conversation)
+    prompt = build_prompt(body, attachments, sandbox or "沿用该线程原设置", conversation,
+                          first=not thread, sandbox_changed=bool(thread and args.sandbox))
 
     ticket = new_ticket()
     job = jobs_dir() / ticket

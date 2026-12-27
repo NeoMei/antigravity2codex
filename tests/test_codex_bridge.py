@@ -85,6 +85,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("resume", call["argv"])
         self.assertEqual(call["argv"][-2], "01a2b5e1-0000-7000-8000-00000000abcd")
         self.assertNotIn("-c", call["argv"])
+        self.assertNotIn("Antigravity 交互约定", call["stdin"])
 
         third = self.run_bridge("send", "--new", "--write", body="新任务")
         call = self.calls()[2]

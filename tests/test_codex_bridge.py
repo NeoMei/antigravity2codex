@@ -53,7 +53,7 @@ class BridgeTest(unittest.TestCase):
         self.env = {**os.environ, "CODEX_BRIDGE_BIN": str(self.fake),
                     "CODEX_BRIDGE_STATE": str(self.tmp / "state"),
                     "CODEX_BRIDGE_HOME": str(self.tmp / "home/.codex"),
-                    "ANTIGRAVITY_CONVERSATION_ID": "conv-1", "ANTIGRAVITY_CSRF_TOKEN": "secret",
+                    "ANTIGRAVITY_CONVERSATION_ID": "conv-0001", "ANTIGRAVITY_CSRF_TOKEN": "secret",
                     "CODEX_THREAD_ID": "should-not-leak", "FAKE_LOG": str(self.log)}
 
     def run_bridge(self, *args, body=None, **env):
@@ -143,7 +143,7 @@ class BridgeTest(unittest.TestCase):
         enabled = self.run_bridge("mode", "enable", **env)
         self.assertEqual(enabled.returncode, 0, enabled.stderr)
         self.assertEqual(self.run_bridge("mode", **env).stdout.strip(), "codex")
-        other = self.run_bridge("mode", ANTIGRAVITY_CONVERSATION_ID="conv-2", **env)
+        other = self.run_bridge("mode", ANTIGRAVITY_CONVERSATION_ID="conv-0002", **env)
         self.assertEqual(other.stdout.strip(), "antigravity")
         text = rule.read_text()
         self.assertIn("- keep me", text)

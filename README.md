@@ -56,7 +56,7 @@ $B mode enable|disable|status|setup|uninstall
 
 ## How it works
 
-- Runs `codex exec --json` (or `codex exec resume <thread>`) detached, with stdout/stderr written to `~/.gemini/antigravity/codex-bridge/jobs/<ticket>/`.
+- Runs a detached worker speaking `codex app-server --listen stdio://` (`thread/start` / `thread/resume` / `turn/start`), with normalized JSONL events written to `~/.gemini/antigravity/codex-bridge/jobs/<ticket>/`. New threads are recorded with `source="vscode"` and `thread_source="user"`, so ChatGPT Desktop includes them in its thread list, search, and local catalog (unlike `codex exec`, which writes `source="exec"` and is filtered out by ChatGPT Desktop).
 - Finds the `HOME` / `CODEX_HOME` of the running ChatGPT desktop app-server process, so threads land in the same data directory the desktop app reads (the app may run with a non-default `HOME`). Override with `CODEX_BRIDGE_HOME`.
 - Strips `CODEX_*` / `ANTIGRAVITY_*` variables from the child environment.
 - The first message of a new thread carries a short interaction contract (non-interactive run, approvals auto-rejected, ask questions in text, don't delegate back).

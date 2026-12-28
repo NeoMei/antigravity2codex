@@ -5,7 +5,7 @@ description: 把任务交给 ChatGPT 桌面版里的 Codex 执行、实施、复
 
 # 发给 Codex
 
-把任务交给 ChatGPT 桌面版里的 Codex。桥接用 `codex exec` 在桌面版的 Codex 数据目录里建真实线程，线程会出现在 ChatGPT 应用「最近」列表，用户可以随时打开接手。同一个 Antigravity 会话加同一个工作目录固定绑定一个 Codex 线程，后续消息续接同一线程。
+把任务交给 ChatGPT 桌面版里的 Codex。桥接通过 `codex app-server --listen stdio://` 在桌面版的 Codex 数据目录里建真实交互线程（`source="vscode"`、`thread_source="user"` 并写入标题），线程会出现在 ChatGPT 应用列表与搜索里，用户可以随时打开接手。同一个 Antigravity 会话加同一个工作目录固定绑定一个 Codex 线程，后续消息续接同一线程。
 
 ```sh
 /usr/bin/python3 -B __BRIDGE__ <子命令>
@@ -49,7 +49,7 @@ description: 把任务交给 ChatGPT 桌面版里的 Codex 执行、实施、复
 ## 权限与边界
 
 - 新线程默认 `read-only`，续接线程默认沿用该线程原设置。用户明确授权修改代码时才加 `--write`（workspace-write），用户明确要求才用 `--sandbox danger-full-access`。
-- `codex exec` 非交互，审批请求会被自动拒绝。Codex 回信说需要授权时，把具体需求转告用户，由用户决定是否改用 `--write` 或去 ChatGPT 里亲自操作。
+- 桥接以非交互模式运行，审批请求会被自动拒绝。Codex 回信说需要授权时，把具体需求转告用户，由用户决定是否改用 `--write` 或去 ChatGPT 里亲自操作。
 - 同一线程同时只能有一个运行中的任务。用户正在 ChatGPT 里操作该线程时，改用 `--new`。
 - Codex 的中间产物不会自动回传。需要交付物时让 Codex 在答复里给出路径，由你按请求核验。
 - 业务项目的分支、PR、CI、合并规则照常适用于 Codex 的改动。

@@ -5,8 +5,10 @@ Sends a request from an Antigravity conversation to Codex as a real thread in
 the ChatGPT desktop app (Codex). Each Antigravity conversation + working
 directory keeps one Codex thread, so follow-ups continue the same chat.
 
-Codex runs detached (`codex exec --json`). Its events are written to a job
-directory, so the job survives if the caller is interrupted and can be
+Codex runs detached via `codex app-server --listen stdio://`, so new threads
+are recorded as interactive (`source="vscode"`, `thread_source="user"`) and
+appear in the ChatGPT desktop app's thread list and search. Events are written
+to a job directory, so the job survives if the caller is interrupted and can be
 collected later with `receive`.
 """
 import argparse
@@ -338,7 +340,7 @@ def build_prompt(body, attachments, sandbox, conversation, first=True, sandbox_c
     if first:
         parts.append(
             "<Antigravity 交互约定>\n"
-            f"本线程由 Antigravity 代理代表用户发起（会话 {conversation}），经非交互 codex exec 运行，"
+            f"本线程由 Antigravity 代理代表用户发起（会话 {conversation}），经非交互 app-server 桥接运行，"
             "答复会转回 Antigravity，用户也可在 ChatGPT 中直接接手。"
             f"沙箱 {sandbox}，审批请求会被自动拒绝，需要授权时在答复中说明。"
             "需要用户决定时用文字列出问题和选项后结束本轮。"
@@ -348,6 +350,263 @@ def build_prompt(body, attachments, sandbox, conversation, first=True, sandbox_c
     elif sandbox_changed:
         parts.append(f"<Antigravity 备注>本轮沙箱改为 {sandbox}。</Antigravity 备注>")
     return "\n\n".join(parts) + "\n"
+
+
+# ------------------------------------------------------- app-server runner
+
+def clean_thread_title(body):
+    for line in body.splitlines():
+        text = " ".join(line.strip().split())
+        if text:
+            return text[:60]
+    return "Antigravity task"
+
+
+def sandbox_policy_for(sandbox, cwd):
+    if sandbox == "read-only":
+        return {"type": "readOnly"}
+    if sandbox == "workspace-write":
+        return {"type": "workspaceWrite", "writableRoots": [cwd]}
+    if sandbox == "danger-full-access":
+        return {"type": "dangerFullAccess"}
+    raise ValueError(f"未知沙箱模式：{sandbox}")
+
+
+def decline_server_request(method):
+    if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+        return {"decision": "decline"}, None
+    if method == "item/permissions/requestApproval":
+        return {"permissions": {}}, None
+    if method == "mcpServer/elicitation/request":
+        return {"action": "decline"}, None
+    if method == "item/tool/requestUserInput":
+        return {"answers": {}}, None
+    if method in ("applyPatchApproval", "execCommandApproval"):
+        return {"decision": {"denied": {"rejection": "非交互桥接已自动拒绝审批请求。"}}}, None
+    return None, {"code": -32601, "message": f"Unsupported server request in bridge: {method}"}
+
+
+def normalize_file_changes(changes):
+    normalized = []
+    for change in changes or []:
+        if not isinstance(change, dict) or not change.get("path"):
+            continue
+        kind = change.get("kind")
+        if isinstance(kind, dict):
+            kind = kind.get("type") or "update"
+        normalized.append({"path": change["path"], "kind": kind or "update"})
+    return normalized
+
+
+def normalize_completed_item(item):
+    itype = item.get("type")
+    if itype == "agentMessage":
+        return {"type": "agent_message", "text": item.get("text") or ""}
+    if itype == "commandExecution":
+        return {"type": "command_execution", "command": item.get("command") or ""}
+    if itype == "fileChange":
+        return {"type": "file_change", "changes": normalize_file_changes(item.get("changes"))}
+    if itype == "error":
+        return {"type": "error", "message": item.get("message") or ""}
+    return {"type": itype or "unknown"}
+
+
+def cmd_run_job(args):
+    """Internal detached worker speaking codex app-server JSON-RPC over stdio."""
+    job = Path(args.job_dir)
+    spec = read_json(job / "run-spec.json")
+    if not isinstance(spec, dict):
+        raise ValueError(f"无法读取任务配置：{job / 'run-spec.json'}")
+
+    events_path = job / "events.jsonl"
+    stderr_path = job / "stderr.log"
+    last_path = job / "last-message.md"
+    next_id = 1
+    process = None
+    final_answer = ""
+    last_agent_message = ""
+    thread_id = spec.get("thread_id")
+
+    with open(events_path, "w", encoding="utf-8") as events_out, \
+            open(stderr_path, "wb") as stderr_out:
+        def emit(event):
+            events_out.write(json.dumps(event, ensure_ascii=False) + "\n")
+            events_out.flush()
+
+        def write_msg(payload):
+            process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            process.stdin.flush()
+
+        def handle_server_request(msg):
+            rid = msg.get("id")
+            method = msg.get("method") or ""
+            result, error = decline_server_request(method)
+            if error is not None:
+                write_msg({"id": rid, "error": error})
+            else:
+                write_msg({"id": rid, "result": result})
+
+        def handle_notification(msg):
+            nonlocal final_answer, last_agent_message
+            method = msg.get("method")
+            params = msg.get("params") or {}
+            if method == "item/started":
+                item = params.get("item") or {}
+                emit({"type": "item.started", "item": normalize_completed_item(item)})
+            elif method == "item/completed":
+                item = params.get("item") or {}
+                norm = normalize_completed_item(item)
+                if item.get("type") == "agentMessage" and item.get("text"):
+                    last_agent_message = item["text"]
+                    if item.get("phase") == "final_answer":
+                        final_answer = item["text"]
+                emit({"type": "item.completed", "item": norm})
+            elif method == "error":
+                if not params.get("willRetry"):
+                    err = params.get("error") or {}
+                    message = err.get("message") if isinstance(err, dict) else str(err)
+                    emit({"type": "error", "message": message or "Codex app-server error"})
+
+        def rpc(method, params=None):
+            nonlocal next_id
+            rid = next_id
+            next_id += 1
+            payload = {"id": rid, "method": method}
+            if params is not None:
+                payload["params"] = params
+            write_msg(payload)
+            while True:
+                line = process.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"Codex app-server 在 {method} 期间意外退出。")
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if "method" in msg and "id" in msg:
+                    handle_server_request(msg)
+                    continue
+                if "method" in msg:
+                    handle_notification(msg)
+                    continue
+                if msg.get("id") == rid:
+                    if "error" in msg and msg["error"]:
+                        err = msg["error"]
+                        detail = err.get("message") if isinstance(err, dict) else str(err)
+                        raise RuntimeError(f"{method} 失败：{detail}")
+                    return msg.get("result") or {}
+
+        try:
+            cmd = [spec["codex_bin"], "app-server", "--listen", "stdio://"]
+            process = subprocess.Popen(
+                cmd, cwd=spec["cwd"],
+                env=child_env(spec["codex_home"], spec.get("home_override")),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_out,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+            )
+            rpc("initialize", {
+                "clientInfo": {"name": "antigravity2codex", "title": "Antigravity", "version": "1.0.0"}
+            })
+            write_msg({"method": "initialized"})
+
+            if spec.get("resumed"):
+                resume_params = {"threadId": thread_id, "approvalPolicy": "never"}
+                if spec.get("cwd"):
+                    resume_params["cwd"] = spec["cwd"]
+                if spec.get("sandbox_explicit") and spec.get("sandbox"):
+                    resume_params["sandbox"] = spec["sandbox"]
+                if spec.get("model"):
+                    resume_params["model"] = spec["model"]
+                res = rpc("thread/resume", resume_params)
+                thread_id = (res.get("thread") or {}).get("id") or thread_id
+            else:
+                start_params = {
+                    "cwd": spec["cwd"],
+                    "sandbox": spec["sandbox"],
+                    "approvalPolicy": "never",
+                    "threadSource": "user",
+                }
+                if spec.get("model"):
+                    start_params["model"] = spec["model"]
+                res = rpc("thread/start", start_params)
+                thread_id = (res.get("thread") or {}).get("id")
+                if not thread_id:
+                    raise RuntimeError("thread/start 未返回线程 ID。")
+                if spec.get("title"):
+                    try:
+                        rpc("thread/name/set", {"threadId": thread_id, "name": spec["title"]})
+                    except RuntimeError:
+                        pass
+
+            emit({"type": "thread.started", "thread_id": thread_id})
+
+            inputs = [{"type": "text", "text": spec["prompt"]}]
+            for image in spec.get("images") or []:
+                inputs.append({"type": "localImage", "path": image})
+            turn_params = {
+                "threadId": thread_id,
+                "input": inputs,
+                "cwd": spec["cwd"],
+                "approvalPolicy": "never",
+            }
+            if not spec.get("resumed") or spec.get("sandbox_explicit"):
+                if spec.get("sandbox"):
+                    turn_params["sandboxPolicy"] = sandbox_policy_for(spec["sandbox"], spec["cwd"])
+            if spec.get("model"):
+                turn_params["model"] = spec["model"]
+            if spec.get("effort"):
+                turn_params["effort"] = spec["effort"]
+
+            turn_res = rpc("turn/start", turn_params)
+            active_turn_id = (turn_res.get("turn") or {}).get("id")
+
+            while True:
+                line = process.stdout.readline()
+                if not line:
+                    emit({"type": "turn.failed", "error": {"message": "Codex app-server 在任务完成前意外退出。"}})
+                    return 1
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if "method" in msg and "id" in msg:
+                    handle_server_request(msg)
+                    continue
+                if msg.get("method") == "turn/completed":
+                    params = msg.get("params") or {}
+                    turn = params.get("turn") or {}
+                    if active_turn_id and turn.get("id") and turn.get("id") != active_turn_id:
+                        continue
+                    status = turn.get("status")
+                    if status == "completed":
+                        answer = (final_answer or last_agent_message).strip()
+                        if answer:
+                            last_path.write_text(answer, encoding="utf-8")
+                        emit({"type": "turn.completed"})
+                        return 0
+                    err = turn.get("error") or {}
+                    message = (err.get("message") if isinstance(err, dict) else None) or f"turn {status}"
+                    emit({"type": "turn.failed", "error": {"message": message}})
+                    return 1
+                if "method" in msg:
+                    handle_notification(msg)
+        except Exception as exc:
+            emit({"type": "turn.failed", "error": {"message": str(exc)}})
+            return 1
+        finally:
+            if process is not None:
+                try:
+                    if process.stdin and not process.stdin.closed:
+                        process.stdin.close()
+                except OSError:
+                    pass
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
 
 
 # --------------------------------------------------------------- commands
@@ -390,43 +649,41 @@ def cmd_send(args):
     images += [str(Path(p).expanduser().resolve()) for p in args.image or []]
     prompt = build_prompt(body, attachments, sandbox or "沿用该线程原设置", conversation,
                           first=not thread, sandbox_changed=bool(thread and args.sandbox))
+    title = clean_thread_title(body)
 
     ticket = new_ticket()
     job = jobs_dir() / ticket
     job.mkdir(mode=0o700, parents=True)
     (job / "prompt.md").write_text(prompt, encoding="utf-8")
 
-    cmd = [codex, "exec"]
-    if thread:
-        cmd += ["resume"]
-    cmd += ["--json", "--skip-git-repo-check", "-o", str(job / "last-message.md")]
-    if thread:
-        if args.sandbox:
-            cmd += ["-c", f'sandbox_mode="{args.sandbox}"']
-    else:
-        cmd += ["--sandbox", sandbox, "-C", cwd]
-    if args.model:
-        cmd += ["-m", args.model]
-    if args.effort:
-        cmd += ["--effort", args.effort]
-    for image in images:
-        cmd += ["-i", image]
-    if thread:
-        cmd += [thread]
-    cmd += ["-"]
+    spec = {
+        "codex_bin": codex,
+        "cwd": cwd,
+        "codex_home": str(home),
+        "home_override": home_override,
+        "thread_id": thread,
+        "resumed": bool(thread),
+        "sandbox": sandbox,
+        "sandbox_explicit": bool(args.sandbox),
+        "model": args.model,
+        "effort": args.effort,
+        "images": images,
+        "prompt": prompt,
+        "title": title,
+    }
+    write_json(job / "run-spec.json", spec)
+    worker_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_run-job", str(job)]
 
     meta = {"ticket": ticket, "status": "running", "cwd": cwd, "conversation": conversation,
             "thread_id": thread, "resumed": bool(thread), "sandbox": sandbox,
             "codex_home": str(home), "codex_home_source": home_source,
+            "transport": "app-server",
             "title": body.strip().splitlines()[0][:80], "started_at": now(),
-            "command": [c if c != str(job / "last-message.md") else "<last-message>" for c in cmd]}
+            "command": [codex, "app-server", "--listen", "stdio://"]}
     write_json(job / "request.json", {"body": body, "attachments": attachments, "images": images})
-    with open(job / "prompt.md", "rb") as stdin, \
-            open(job / "events.jsonl", "wb") as stdout, \
-            open(job / "stderr.log", "wb") as stderr:
-        process = subprocess.Popen(cmd, cwd=cwd, env=child_env(home, home_override),
-                                   stdin=stdin, stdout=stdout, stderr=stderr,
-                                   start_new_session=True)
+    process = subprocess.Popen(worker_cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
     meta["pid"] = process.pid
     write_json(job / "meta.json", meta)
     print(f"已提交 Codex（{home_source}）。票据 {ticket}", file=sys.stderr, flush=True)
@@ -687,10 +944,13 @@ def main(argv=None):
     mode.add_argument("action", nargs="?", default="status",
                       choices=("enable", "disable", "status", "setup", "uninstall"))
 
+    runner = sub.add_parser("_run-job")
+    runner.add_argument("job_dir")
+
     args = parser.parse_args(argv)
     handlers = {"send": cmd_send, "receive": cmd_receive, "progress": cmd_progress,
                 "context": cmd_context, "reset": cmd_reset, "open": cmd_open,
-                "mode": cmd_mode}
+                "mode": cmd_mode, "_run-job": cmd_run_job}
     try:
         return handlers[args.command](args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

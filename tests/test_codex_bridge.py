@@ -18,26 +18,65 @@ FAKE = textwrap.dedent("""\
     import json, os, sys, time
     args = sys.argv[1:]
     log = os.environ["FAKE_LOG"]
-    with open(log, "a") as f:
-        f.write(json.dumps({"argv": args, "cwd": os.getcwd(),
-                            "codex_home": os.environ.get("CODEX_HOME"),
-                            "leak": [k for k in os.environ if k.startswith(("ANTIGRAVITY_", "CODEX_THREAD"))],
-                            "stdin": sys.stdin.read()}) + "\\n")
-    out = args[args.index("-o") + 1]
-    thread = args[-2] if "resume" in args else "01a2b5e1-0000-7000-8000-00000000abcd"
     mode = os.environ.get("FAKE_MODE", "ok")
-    print(json.dumps({"type": "thread.started", "thread_id": thread}), flush=True)
-    if mode == "slow":
-        time.sleep(3)
-    if mode == "fail":
-        print(json.dumps({"type": "turn.failed", "error": {"message": "boom"}}), flush=True)
-        sys.exit(1)
-    print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}}))
-    print(json.dumps({"type": "item.completed", "item": {"type": "file_change",
-          "changes": [{"path": "a.txt", "kind": "add"}]}}))
-    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "完成：已处理"}}))
-    print(json.dumps({"type": "turn.completed"}))
-    open(out, "w").write("完成：已处理")
+    records = []
+    thread = "01a2b5e1-0000-7000-8000-00000000abcd"
+    for line in sys.stdin:
+        msg = json.loads(line)
+        records.append(msg)
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            resp = {"id": rid, "result": {"userAgent": "fake"}}
+            print(json.dumps(resp), flush=True)
+        elif method == "initialized":
+            continue
+        elif method == "thread/start":
+            print(json.dumps({"id": rid, "result": {"thread": {"id": thread, "source": "vscode"}}}), flush=True)
+        elif method == "thread/resume":
+            thread = params["threadId"]
+            print(json.dumps({"id": rid, "result": {"thread": {"id": thread, "source": "vscode"}}}), flush=True)
+        elif method == "thread/name/set":
+            print(json.dumps({"id": rid, "result": {}}), flush=True)
+        elif method == "turn/start":
+            with open(log, "a") as f:
+                f.write(json.dumps({"argv": args, "cwd": os.getcwd(),
+                                    "codex_home": os.environ.get("CODEX_HOME"),
+                                    "leak": [k for k in os.environ if k.startswith(("ANTIGRAVITY_", "CODEX_THREAD"))],
+                                    "requests": records}) + "\\n")
+            print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}}), flush=True)
+            if mode == "slow":
+                time.sleep(3)
+            if mode == "approval":
+                print(json.dumps({"id": 99, "method": "item/commandExecution/requestApproval",
+                                  "params": {"command": "rm -rf /"}}), flush=True)
+                reply = json.loads(sys.stdin.readline())
+                with open(log, "a") as f:
+                    f.write(json.dumps({"approval_reply": reply}) + "\\n")
+            if mode == "fail":
+                print(json.dumps({"method": "turn/completed", "params": {
+                    "threadId": thread,
+                    "turn": {"id": "turn-1", "status": "failed", "error": {"message": "boom"}}
+                }}), flush=True)
+                sys.exit(0)
+            print(json.dumps({"method": "item/completed", "params": {
+                "threadId": thread, "turnId": "turn-1",
+                "item": {"id": "i1", "type": "commandExecution", "command": "ls"}
+            }}), flush=True)
+            print(json.dumps({"method": "item/completed", "params": {
+                "threadId": thread, "turnId": "turn-1",
+                "item": {"id": "i2", "type": "fileChange", "status": "completed",
+                         "changes": [{"path": "a.txt", "diff": "", "kind": {"type": "add"}}]}
+            }}), flush=True)
+            print(json.dumps({"method": "item/completed", "params": {
+                "threadId": thread, "turnId": "turn-1",
+                "item": {"id": "i3", "type": "agentMessage", "phase": "final_answer", "text": "完成：已处理"}
+            }}), flush=True)
+            print(json.dumps({"method": "turn/completed", "params": {
+                "threadId": thread,
+                "turn": {"id": "turn-1", "status": "completed"}
+            }}), flush=True)
     """)
 
 
@@ -64,6 +103,12 @@ class BridgeTest(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def request_by_method(self, call, method):
+        for req in call["requests"]:
+            if req.get("method") == method:
+                return req
+        return None
+
     def test_send_then_resume_same_thread(self):
         first = self.run_bridge("send", body="请检查项目")
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -71,32 +116,56 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("codex://threads/01a2b5e1-0000-7000-8000-00000000abcd", first.stdout)
         self.assertIn("add a.txt", first.stdout)
         call = self.calls()[0]
-        self.assertNotIn("resume", call["argv"])
-        self.assertIn("read-only", call["argv"])
+        self.assertEqual(call["argv"], ["app-server", "--listen", "stdio://"])
         self.assertEqual(call["cwd"], str(self.work.resolve()))
         self.assertEqual(call["codex_home"], str(self.tmp / "home/.codex"))
         self.assertEqual(call["leak"], [])
-        self.assertIn("请检查项目", call["stdin"])
-        self.assertIn("Antigravity 交互约定", call["stdin"])
+        start = self.request_by_method(call, "thread/start")
+        self.assertIsNotNone(start)
+        self.assertEqual(start["params"]["sandbox"], "read-only")
+        self.assertEqual(start["params"]["threadSource"], "user")
+        name_req = self.request_by_method(call, "thread/name/set")
+        self.assertEqual(name_req["params"]["name"], "请检查项目")
+        turn = self.request_by_method(call, "turn/start")
+        self.assertEqual(turn["params"]["sandboxPolicy"], {"type": "readOnly"})
+        text = turn["params"]["input"][0]["text"]
+        self.assertIn("请检查项目", text)
+        self.assertIn("Antigravity 交互约定", text)
 
         second = self.run_bridge("send", body="继续")
         self.assertEqual(second.returncode, 0, second.stderr)
         call = self.calls()[1]
-        self.assertIn("resume", call["argv"])
-        self.assertEqual(call["argv"][-2], "01a2b5e1-0000-7000-8000-00000000abcd")
-        self.assertNotIn("-c", call["argv"])
-        self.assertNotIn("Antigravity 交互约定", call["stdin"])
+        resume = self.request_by_method(call, "thread/resume")
+        self.assertIsNotNone(resume)
+        self.assertEqual(resume["params"]["threadId"], "01a2b5e1-0000-7000-8000-00000000abcd")
+        self.assertNotIn("sandbox", resume["params"])
+        turn = self.request_by_method(call, "turn/start")
+        self.assertNotIn("sandboxPolicy", turn["params"])
+        self.assertNotIn("Antigravity 交互约定", turn["params"]["input"][0]["text"])
 
         third = self.run_bridge("send", "--new", "--write", body="新任务")
         call = self.calls()[2]
-        self.assertNotIn("resume", call["argv"])
-        self.assertIn("workspace-write", call["argv"])
+        start = self.request_by_method(call, "thread/start")
+        self.assertEqual(start["params"]["sandbox"], "workspace-write")
+        turn = self.request_by_method(call, "turn/start")
+        self.assertEqual(turn["params"]["sandboxPolicy"],
+                         {"type": "workspaceWrite", "writableRoots": [str(self.work.resolve())]})
 
     def test_explicit_sandbox_on_resume(self):
         self.run_bridge("send", body="a")
         self.run_bridge("send", "--write", body="b")
         call = self.calls()[1]
-        self.assertIn('sandbox_mode="workspace-write"', call["argv"])
+        resume = self.request_by_method(call, "thread/resume")
+        self.assertEqual(resume["params"]["sandbox"], "workspace-write")
+        turn = self.request_by_method(call, "turn/start")
+        self.assertEqual(turn["params"]["sandboxPolicy"],
+                         {"type": "workspaceWrite", "writableRoots": [str(self.work.resolve())]})
+
+    def test_approval_request_is_declined(self):
+        result = self.run_bridge("send", body="测试审批", FAKE_MODE="approval")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reply = self.calls()[1]["approval_reply"]
+        self.assertEqual(reply, {"id": 99, "result": {"decision": "decline"}})
 
     def test_failure_reports_error(self):
         result = self.run_bridge("send", body="x", FAKE_MODE="fail")
@@ -123,7 +192,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("completed", self.run_bridge("progress").stdout)
         self.assertIn("已解除绑定", self.run_bridge("reset").stdout)
         self.run_bridge("send", body="b")
-        self.assertNotIn("resume", self.calls()[1]["argv"])
+        self.assertIsNotNone(self.request_by_method(self.calls()[1], "thread/start"))
 
     def test_attachment_listed(self):
         note = self.tmp / "note.md"
@@ -132,8 +201,9 @@ class BridgeTest(unittest.TestCase):
         image.write_bytes(b"\x89PNG")
         self.run_bridge("send", "--attach", str(note), "--attach", str(image), body="看附件")
         call = self.calls()[0]
-        self.assertIn(str(note.resolve()), call["stdin"])
-        self.assertIn(str(image.resolve()), call["argv"])
+        turn = self.request_by_method(call, "turn/start")
+        self.assertIn(str(note.resolve()), turn["params"]["input"][0]["text"])
+        self.assertIn({"type": "localImage", "path": str(image.resolve())}, turn["params"]["input"])
 
     def test_chat_mode(self):
         rule = self.tmp / "GEMINI.md"

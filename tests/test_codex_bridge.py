@@ -327,6 +327,73 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("占用写入锁", res.stdout)
         self.assertIn("--new", res.stdout)
 
+    def test_desktop_project_lookup_and_auto_registration(self):
+        sys.path.insert(0, str(ROOT))
+        import codex_bridge as cb
+        codex_home = self.tmp / "home/.codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        gs = codex_home / ".codex-global-state.sqlite"
+        conn = sqlite3.connect(gs)
+        conn.execute("CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))")
+        other_dir = self.tmp / "existing-proj"
+        other_dir.mkdir()
+        conn.execute("INSERT INTO settings VALUES ('global', 'local-projects', ?)", (json.dumps({
+            "legacy-1": {"id": "legacy-1", "name": "existing-proj", "rootPaths": [str(other_dir.resolve())]}
+        }),))
+        conn.execute("INSERT INTO settings VALUES ('global', 'app-server-project-id-by-legacy-project-id-by-host', ?)", (json.dumps({
+            f"local:{codex_home.resolve()}": {"legacy-1": "srv-1"}
+        }),))
+        conn.commit()
+        conn.close()
+
+        # Existing root & subdirectory match directly without invoking opener
+        hit = cb.desktop_project_for_cwd(codex_home, other_dir)
+        self.assertEqual(hit["legacy_id"], "legacy-1")
+        self.assertEqual(hit["server_id"], "srv-1")
+        sub = other_dir / "nested"
+        sub.mkdir()
+        self.assertEqual(cb.desktop_project_for_cwd(codex_home, sub)["server_id"], "srv-1")
+
+        # Unregistered cwd triggers codex://threads/new?path=... when running on macOS desktop
+        opened = []
+        def fake_open(url):
+            opened.append(url)
+            c = sqlite3.connect(gs)
+            lp = json.loads(c.execute("SELECT value FROM settings WHERE scope='global' AND key='local-projects'").fetchone()[0])
+            lp["legacy-2"] = {"id": "legacy-2", "name": "work dir", "rootPaths": [str(self.work.resolve())]}
+            c.execute("UPDATE settings SET value=? WHERE scope='global' AND key='local-projects'", (json.dumps(lp),))
+            mp = json.loads(c.execute("SELECT value FROM settings WHERE scope='global' AND key='app-server-project-id-by-legacy-project-id-by-host'").fetchone()[0])
+            mp[f"local:{codex_home.resolve()}"]["legacy-2"] = "srv-2"
+            c.execute("UPDATE settings SET value=? WHERE scope='global' AND key='app-server-project-id-by-legacy-project-id-by-host'", (json.dumps(mp),))
+            c.commit()
+            c.close()
+
+        saved = os.environ.pop("CODEX_BRIDGE_HOME", None)
+        try:
+            reg = cb.ensure_desktop_project(codex_home, self.work, "ChatGPT 桌面版", opener=fake_open, timeout=1.0)
+        finally:
+            if saved is not None:
+                os.environ["CODEX_BRIDGE_HOME"] = saved
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].startswith("codex://threads/new?path="))
+        self.assertIn("work%20dir", opened[0])
+        self.assertEqual(reg["server_id"], "srv-2")
+
+        # Calling again is a no-op
+        opened.clear()
+        cb.ensure_desktop_project(codex_home, self.work, "ChatGPT 桌面版", opener=fake_open, timeout=0.1)
+        self.assertEqual(opened, [])
+
+        # Preferred server_id takes priority over duplicate state_5 entries
+        dup_projects = [
+            {"id": "srv-old", "name": "work dir", "roots": [{"path": str(self.work.resolve())}]},
+            {"id": "srv-2", "name": "work dir", "roots": [{"path": str(self.work.resolve())}]},
+        ]
+        res = self.run_bridge("send", body="优先绑定桌面项目", FAKE_PROJECTS=json.dumps(dup_projects))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        start = self.request_by_method(self.calls()[0], "thread/start")
+        self.assertEqual(start["params"]["projectId"], "srv-2")
+
 
 if __name__ == "__main__":
     unittest.main()

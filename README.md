@@ -56,15 +56,16 @@ $B mode enable|disable|status|setup|uninstall
 
 ## How it works
 
-- Runs a detached worker speaking `codex app-server --listen stdio://` (`thread/start` / `thread/resume` / `turn/start`), with normalized JSONL events written to `~/.gemini/antigravity/codex-bridge/jobs/<ticket>/`. New threads are recorded with `source="vscode"`, `thread_source="user"`, and `originator="Codex Desktop"` (via `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` and `clientInfo`), and are automatically matched to (or registered as) a Codex project via `project/list` / `project/create` + `projectId`, so ChatGPT Desktop includes them in its project sidebar, thread list, and search.
+- Runs a detached worker speaking `codex app-server --listen stdio://` (`thread/start` / `thread/resume` / `turn/start`), with normalized JSONL events written to `~/.gemini/antigravity/codex-bridge/jobs/<ticket>/`. New threads are recorded with `source="vscode"`, `thread_source="user"`, and `originator="Codex Desktop"` (via `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` and `clientInfo`), and are bound to a matching Codex project via `project/list` / `project/create` + `projectId`.
+- If the working directory is not yet registered in ChatGPT Desktop's sidebar (`local-projects` in `.codex-global-state.sqlite`), `send` automatically registers it once via `open -g "codex://threads/new?path=<cwd>"` so the project appears immediately in the running desktop sidebar without restarting ChatGPT (opt out with `CODEX_BRIDGE_NO_DESKTOP_REGISTER=1`).
 - Legacy `source="exec"` (or archived) sessions left over from pre-`app-server` versions are automatically detected via read-only inspection of `state_*.sqlite` and replaced with a new visible thread on the next `send`.
-- Note on live sidebar latency & writer locks: because ChatGPT Desktop keeps its own private `app-server` and local catalog cache (`~/.codex/sqlite/codex.db`), newly created threads from an external `app-server` may not appear in the running sidebar until the desktop app reloads/syncs or you open `codex://threads/<id>`. If a thread is open in ChatGPT Desktop when you resume it from Antigravity, Codex may report `already has an active writer`; switch away from that thread in the desktop app or pass `--new`.
+- Note on live sidebar sync & writer locks: ChatGPT Desktop refreshes its local catalog cache (`~/.codex/sqlite/codex.db`) automatically when you focus its window (throttled to ~30s), or immediately when opening `codex://threads/<id>`. If a thread is open in ChatGPT Desktop when you resume it from Antigravity, Codex may report `already has an active writer`; switch away from that thread in the desktop app or pass `--new`.
 - Finds the `HOME` / `CODEX_HOME` of the running ChatGPT desktop app-server process, so threads land in the same data directory the desktop app reads (the app may run with a non-default `HOME`). Override with `CODEX_BRIDGE_HOME`.
 - Strips `CODEX_*` / `ANTIGRAVITY_*` variables from the child environment.
 - The first message of a new thread carries a short interaction contract (non-interactive run, approvals auto-rejected, ask questions in text, don't delegate back).
 - Chat mode state is stored per Antigravity conversation ID in `~/.gemini/antigravity/codex-bridge/chat-mode/`.
 
-Environment overrides: `CODEX_BRIDGE_BIN`, `CODEX_BRIDGE_HOME`, `CODEX_BRIDGE_STATE`, `CODEX_BRIDGE_RULE_FILE`, `ANTIGRAVITY_SKILLS_DIR` (install target).
+Environment overrides: `CODEX_BRIDGE_BIN`, `CODEX_BRIDGE_HOME`, `CODEX_BRIDGE_STATE`, `CODEX_BRIDGE_RULE_FILE`, `CODEX_BRIDGE_NO_DESKTOP_REGISTER`, `ANTIGRAVITY_SKILLS_DIR` (install target).
 
 ## Other direction (Codex → Antigravity)
 

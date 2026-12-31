@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 
 STATE = Path(os.environ.get("CODEX_BRIDGE_STATE",
@@ -465,7 +466,108 @@ def normalize_path(path):
         return os.path.normpath(str(path))
 
 
-def resolve_or_create_project(rpc, cwd):
+def global_state_db_path(home):
+    path = Path(home) / ".codex-global-state.sqlite"
+    return path if path.is_file() else None
+
+
+def read_global_state_setting(home, key, scope="global"):
+    """Best-effort read-only lookup of a JSON setting in .codex-global-state.sqlite."""
+    db = global_state_db_path(home)
+    if db is None:
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE scope = ? AND key = ?",
+                (scope, key),
+            ).fetchone()
+            return json.loads(row[0]) if row and row[0] else None
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+
+
+def desktop_project_for_cwd(home, cwd):
+    """Find the ChatGPT Desktop local-projects entry covering cwd (if any)."""
+    projects = read_global_state_setting(home, "local-projects")
+    if not isinstance(projects, dict):
+        return None
+    target = normalize_path(cwd)
+    best = None
+    best_len = -1
+    for legacy_id, item in projects.items():
+        if not isinstance(item, dict):
+            continue
+        for raw in item.get("rootPaths") or []:
+            if not isinstance(raw, str) or not raw:
+                continue
+            norm_root = normalize_path(raw)
+            if norm_root == target:
+                best = (legacy_id, item, norm_root)
+                best_len = len(norm_root) + 100000
+                break
+            prefix = norm_root.rstrip("/") + "/"
+            if target.startswith(prefix) and len(norm_root) > best_len:
+                best = (legacy_id, item, norm_root)
+                best_len = len(norm_root)
+    if best is None:
+        return None
+    legacy_id, item, norm_root = best
+    server_id = None
+    mapping = read_global_state_setting(home, "app-server-project-id-by-legacy-project-id-by-host")
+    if isinstance(mapping, dict):
+        host_key = f"local:{normalize_path(home)}"
+        host_map = mapping.get(host_key)
+        if not isinstance(host_map, dict):
+            for k, v in mapping.items():
+                if isinstance(k, str) and k.startswith("local:") and isinstance(v, dict):
+                    host_map = v
+                    break
+        if isinstance(host_map, dict):
+            server_id = host_map.get(legacy_id)
+    return {"legacy_id": legacy_id, "server_id": server_id,
+            "name": item.get("name"), "root": norm_root}
+
+
+def ensure_desktop_project(home, cwd, home_source, opener=None, timeout=3.0):
+    """Ensure cwd is registered in ChatGPT Desktop's local-projects sidebar."""
+    existing = desktop_project_for_cwd(home, cwd)
+    if existing is not None:
+        return existing
+    if (os.environ.get("CODEX_BRIDGE_NO_DESKTOP_REGISTER") == "1"
+            or os.environ.get("CODEX_BRIDGE_HOME")
+            or sys.platform != "darwin"
+            or home_source != "ChatGPT 桌面版"
+            or global_state_db_path(home) is None):
+        return None
+    target = normalize_path(cwd)
+    url = "codex://threads/new?path=" + urllib.parse.quote(target, safe="/")
+    try:
+        if opener is not None:
+            opener(url)
+        else:
+            subprocess.run(["open", "-g", url], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    deadline = time.monotonic() + max(timeout, 0.0)
+    found = None
+    while True:
+        found = desktop_project_for_cwd(home, target)
+        if found is not None and found.get("server_id"):
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    if found is not None:
+        print(f"已自动将项目目录注册到 ChatGPT 桌面版：{target}", file=sys.stderr, flush=True)
+    return found
+
+
+def resolve_or_create_project(rpc, cwd, preferred_project_id=None):
     """Match cwd to an existing Codex project, or create one (best-effort)."""
     target = normalize_path(cwd)
     projects = []
@@ -484,6 +586,11 @@ def resolve_or_create_project(rpc, cwd):
             seen_cursors.add(cursor)
     except RuntimeError:
         return None
+
+    if preferred_project_id:
+        for project in projects:
+            if project.get("id") == preferred_project_id:
+                return preferred_project_id
 
     best_id = None
     best_len = -1
@@ -644,7 +751,7 @@ def cmd_run_job(args):
                 }
                 if spec.get("model"):
                     start_params["model"] = spec["model"]
-                project_id = resolve_or_create_project(rpc, spec["cwd"])
+                project_id = resolve_or_create_project(rpc, spec["cwd"], spec.get("project_id"))
                 if project_id:
                     start_params["projectId"] = project_id
                 try:
@@ -777,6 +884,10 @@ def cmd_send(args):
             raise ValueError(f"该 Codex 线程仍有任务在运行（票据 {busy}）。"
                              "先用 progress/receive 查看，或加 --new 另开线程。")
 
+    # Ensure the directory is registered in ChatGPT Desktop's sidebar project list
+    # (no-op when already registered) so new threads appear under its project immediately.
+    desktop_project = ensure_desktop_project(home, cwd, home_source)
+
     # New threads default to read-only; resumed threads keep their saved policy
     # unless a sandbox is requested explicitly.
     sandbox = args.sandbox or ("read-only" if not thread else (session or {}).get("sandbox"))
@@ -798,6 +909,7 @@ def cmd_send(args):
         "home_override": home_override,
         "thread_id": thread,
         "resumed": bool(thread),
+        "project_id": (desktop_project or {}).get("server_id"),
         "sandbox": sandbox,
         "sandbox_explicit": bool(args.sandbox),
         "model": args.model,
@@ -913,13 +1025,17 @@ def cmd_context(args):
     session = load_session(conversation, cwd)
     tid = (session or {}).get("thread_id")
     info = thread_db_info(home, tid) if tid else None
+    desktop_proj = desktop_project_for_cwd(home, cwd)
     payload = {
         "antigravity_conversation": conversation, "cwd": cwd,
         "codex_cli": codex_bin(), "codex_home": str(home), "codex_home_source": source,
         "home_override": override,
         "codex_thread": thread_link(tid),
         "sandbox": (session or {}).get("sandbox"), "last_ticket": (session or {}).get("last_ticket"),
+        "desktop_project_registered": desktop_proj is not None,
     }
+    if desktop_proj is not None:
+        payload["desktop_project_name"] = desktop_proj.get("name")
     if info is not None:
         payload["thread_source_kind"] = info.get("source")
         payload["thread_originator"] = info.get("originator")

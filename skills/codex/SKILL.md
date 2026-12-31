@@ -5,7 +5,7 @@ description: 把任务交给 ChatGPT 桌面版里的 Codex 执行、实施、复
 
 # 发给 Codex
 
-把任务交给 ChatGPT 桌面版里的 Codex。桥接通过 `codex app-server --listen stdio://` 在桌面版的 Codex 数据目录里建真实交互线程（`source="vscode"`、`thread_source="user"`、`originator="Codex Desktop"`，自动匹配或创建对应项目并写入标题），线程会出现在 ChatGPT 桌面版项目列表与搜索里，用户可以随时打开接手。同一个 Antigravity 会话加同一个工作目录固定绑定一个 Codex 线程，后续消息续接同一线程（若旧绑定为已归档或旧版 `codex exec` 不可见线程，会自动改开新线程）。
+把任务交给 ChatGPT 桌面版里的 Codex。桥接通过 `codex app-server --listen stdio://` 在桌面版的 Codex 数据目录里建真实交互线程（`source="vscode"`、`thread_source="user"`、`originator="Codex Desktop"` 并写入标题）；若当前工作目录尚未加入 ChatGPT 桌面版侧边栏项目列表，会自动通过 `codex://threads/new?path=...` 一次性注册到桌面版侧边栏（无需重启 Codex），线程会直接出现在对应项目下与搜索里，用户可以随时打开接手。同一个 Antigravity 会话加同一个工作目录固定绑定一个 Codex 线程，后续消息续接同一线程（若旧绑定为已归档或旧版 `codex exec` 不可见线程，会自动改开新线程）。
 
 ```sh
 /usr/bin/python3 -B __BRIDGE__ <子命令>

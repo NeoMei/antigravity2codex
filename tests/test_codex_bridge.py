@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -19,8 +20,9 @@ FAKE = textwrap.dedent("""\
     args = sys.argv[1:]
     log = os.environ["FAKE_LOG"]
     mode = os.environ.get("FAKE_MODE", "ok")
+    existing_projects = json.loads(os.environ.get("FAKE_PROJECTS", "[]"))
     records = []
-    thread = "01a2b5e1-0000-7000-8000-00000000abcd"
+    thread = os.environ.get("FAKE_THREAD", "01a2b5e1-0000-7000-8000-00000000abcd")
     for line in sys.stdin:
         msg = json.loads(line)
         records.append(msg)
@@ -32,17 +34,32 @@ FAKE = textwrap.dedent("""\
             print(json.dumps(resp), flush=True)
         elif method == "initialized":
             continue
+        elif method == "project/list":
+            if mode == "no_projects_rpc":
+                print(json.dumps({"id": rid, "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+            else:
+                print(json.dumps({"id": rid, "result": {"data": existing_projects, "nextCursor": None}}), flush=True)
+        elif method == "project/create":
+            created = {"id": "01a2b5e1-0000-7000-8000-00000000proj", "name": params.get("name"), "roots": params.get("roots")}
+            print(json.dumps({"id": rid, "result": {"project": created}}), flush=True)
         elif method == "thread/start":
-            print(json.dumps({"id": rid, "result": {"thread": {"id": thread, "source": "vscode"}}}), flush=True)
+            if mode == "reject_project_id" and "projectId" in params:
+                print(json.dumps({"id": rid, "error": {"code": -32602, "message": "unknown field projectId"}}), flush=True)
+            else:
+                print(json.dumps({"id": rid, "result": {"thread": {"id": thread, "source": "vscode"}}}), flush=True)
         elif method == "thread/resume":
-            thread = params["threadId"]
-            print(json.dumps({"id": rid, "result": {"thread": {"id": thread, "source": "vscode"}}}), flush=True)
+            if mode == "active_writer":
+                print(json.dumps({"id": rid, "error": {"code": -32000, "message": f"thread {params['threadId']} already has an active writer"}}), flush=True)
+            else:
+                thread = params["threadId"]
+                print(json.dumps({"id": rid, "result": {"thread": {"id": thread, "source": "vscode"}}}), flush=True)
         elif method == "thread/name/set":
             print(json.dumps({"id": rid, "result": {}}), flush=True)
         elif method == "turn/start":
             with open(log, "a") as f:
                 f.write(json.dumps({"argv": args, "cwd": os.getcwd(),
                                     "codex_home": os.environ.get("CODEX_HOME"),
+                                    "originator": os.environ.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE"),
                                     "leak": [k for k in os.environ if k.startswith(("ANTIGRAVITY_", "CODEX_THREAD"))],
                                     "requests": records}) + "\\n")
             print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}}), flush=True)
@@ -119,11 +136,21 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(call["argv"], ["app-server", "--listen", "stdio://"])
         self.assertEqual(call["cwd"], str(self.work.resolve()))
         self.assertEqual(call["codex_home"], str(self.tmp / "home/.codex"))
+        self.assertEqual(call["originator"], "Codex Desktop")
         self.assertEqual(call["leak"], [])
+        init = self.request_by_method(call, "initialize")
+        self.assertEqual(init["params"]["clientInfo"]["name"], "codex_desktop")
+        self.assertEqual(init["params"]["clientInfo"]["title"], "Codex Desktop")
+        self.assertTrue(init["params"]["capabilities"]["experimentalApi"])
+        created_proj = self.request_by_method(call, "project/create")
+        self.assertIsNotNone(created_proj)
+        self.assertEqual(created_proj["params"]["name"], "work dir")
+        self.assertEqual(created_proj["params"]["roots"], [{"path": str(self.work.resolve())}])
         start = self.request_by_method(call, "thread/start")
         self.assertIsNotNone(start)
         self.assertEqual(start["params"]["sandbox"], "read-only")
         self.assertEqual(start["params"]["threadSource"], "user")
+        self.assertEqual(start["params"]["projectId"], "01a2b5e1-0000-7000-8000-00000000proj")
         name_req = self.request_by_method(call, "thread/name/set")
         self.assertEqual(name_req["params"]["name"], "请检查项目")
         turn = self.request_by_method(call, "turn/start")
@@ -231,6 +258,74 @@ class BridgeTest(unittest.TestCase):
     def test_rejects_empty_body(self):
         result = self.run_bridge("send", body="  ")
         self.assertEqual(result.returncode, 1)
+
+    def test_matches_existing_project_without_creating(self):
+        existing = [{"id": "01a20000-0000-7000-8000-000000001111", "name": "work",
+                     "roots": [{"path": str(self.work.resolve())}]}]
+        res = self.run_bridge("send", body="匹配已有项目", FAKE_PROJECTS=json.dumps(existing))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        call = self.calls()[0]
+        self.assertIsNone(self.request_by_method(call, "project/create"))
+        start = self.request_by_method(call, "thread/start")
+        self.assertEqual(start["params"]["projectId"], "01a20000-0000-7000-8000-000000001111")
+
+    def test_graceful_fallback_when_projects_unsupported(self):
+        res = self.run_bridge("send", body="无项目RPC", FAKE_MODE="no_projects_rpc")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        start = self.request_by_method(self.calls()[0], "thread/start")
+        self.assertNotIn("projectId", start["params"])
+
+        res2 = self.run_bridge("send", "--new", body="不认projectId", FAKE_MODE="reject_project_id")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        starts = [r for r in self.calls()[1]["requests"] if r.get("method") == "thread/start"]
+        self.assertEqual(len(starts), 2)
+        self.assertIn("projectId", starts[0]["params"])
+        self.assertNotIn("projectId", starts[1]["params"])
+
+    def test_replaces_legacy_exec_thread_and_reports_context(self):
+        codex_home = self.tmp / "home/.codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        db = codex_home / "state_5.sqlite"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT, originator TEXT, archived INTEGER, project_id TEXT)"
+        )
+        legacy_id = "01a2b5e1-0000-7000-8000-00000000eeee"
+        new_id = "01a2b5e1-0000-7000-8000-000000001234"
+        conn.execute("INSERT INTO threads VALUES (?, 'exec', 'codex_exec', 0, NULL)", (legacy_id,))
+        conn.execute("INSERT INTO threads VALUES (?, 'vscode', 'Codex Desktop', 0, 'proj-1')", (new_id,))
+        conn.commit()
+        conn.close()
+
+        state_dir = self.tmp / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "sessions.json").write_text(json.dumps({
+            f"conv-0001|{self.work.resolve()}": {
+                "thread_id": legacy_id, "sandbox": "read-only", "last_ticket": "cx-20261228-000000-abcdef"
+            }
+        }))
+        ctx_before = json.loads(self.run_bridge("context").stdout)
+        self.assertFalse(ctx_before["desktop_visible"])
+        self.assertEqual(ctx_before["thread_source_kind"], "exec")
+
+        res = self.run_bridge("send", body="续接测试", FAKE_THREAD=new_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("旧版 codex exec 线程", res.stderr)
+        call = self.calls()[0]
+        self.assertIsNotNone(self.request_by_method(call, "thread/start"))
+        self.assertIsNone(self.request_by_method(call, "thread/resume"))
+
+        ctx_after = json.loads(self.run_bridge("context").stdout)
+        self.assertTrue(ctx_after["desktop_visible"])
+        self.assertEqual(ctx_after["thread_originator"], "Codex Desktop")
+        self.assertEqual(ctx_after["thread_project_id"], "proj-1")
+
+    def test_active_writer_conflict_gives_clear_hint(self):
+        self.run_bridge("send", body="首轮")
+        res = self.run_bridge("send", body="次轮冲突", FAKE_MODE="active_writer")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("占用写入锁", res.stdout)
+        self.assertIn("--new", res.stdout)
 
 
 if __name__ == "__main__":

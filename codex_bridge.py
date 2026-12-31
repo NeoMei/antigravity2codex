@@ -6,10 +6,11 @@ the ChatGPT desktop app (Codex). Each Antigravity conversation + working
 directory keeps one Codex thread, so follow-ups continue the same chat.
 
 Codex runs detached via `codex app-server --listen stdio://`, so new threads
-are recorded as interactive (`source="vscode"`, `thread_source="user"`) and
-appear in the ChatGPT desktop app's thread list and search. Events are written
-to a job directory, so the job survives if the caller is interrupted and can be
-collected later with `receive`.
+are recorded as interactive (`source="vscode"`, `thread_source="user"`,
+`originator="Codex Desktop"`) and bound to a matching Codex project (auto-created
+if needed), so they appear in the ChatGPT desktop app's project tree, thread
+list, and search. Events are written to a job directory, so the job survives if
+the caller is interrupted and can be collected later with `receive`.
 """
 import argparse
 import hashlib
@@ -18,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,8 @@ STATE = Path(os.environ.get("CODEX_BRIDGE_STATE",
                             Path.home() / ".gemini/antigravity/codex-bridge")).expanduser()
 APP_CLI = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 APP_SERVER_MARK = "/ChatGPT.app/Contents/Resources/codex-cli/"
+DESKTOP_ORIGINATOR = "Codex Desktop"
+DESKTOP_CLIENT = {"name": "codex_desktop", "title": "Codex Desktop", "version": "1.0.0"}
 MAX_BODY = 32000
 MAX_ATTACH = 50 * 1024 * 1024
 PENDING = 75
@@ -138,9 +142,52 @@ def codex_home():
 def child_env(home, override):
     env = {k: v for k, v in os.environ.items() if not k.startswith(STRIP_ENV)}
     env["CODEX_HOME"] = str(home)
+    env["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] = DESKTOP_ORIGINATOR
     if override:
         env["HOME"] = override
     return env
+
+
+def state_db_path(home):
+    """Locate the highest-numbered Codex state_*.sqlite database in CODEX_HOME."""
+    root = Path(home)
+    if not root.is_dir():
+        return None
+    candidates = []
+    for path in root.glob("state_*.sqlite"):
+        match = re.fullmatch(r"state_(\d+)\.sqlite", path.name)
+        if match and path.is_file():
+            candidates.append((int(match.group(1)), path))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def thread_db_info(home, thread_id):
+    """Best-effort read-only lookup of a thread row in Codex state_*.sqlite."""
+    if not thread_id:
+        return None
+    db = state_db_path(home)
+    if db is None:
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
+            wanted = [col for col in ("source", "originator", "archived", "project_id", "thread_source")
+                      if col in cols]
+            if not wanted:
+                return None
+            row = conn.execute(
+                f"SELECT {', '.join(wanted)} FROM threads WHERE id = ?",
+                (thread_id,),
+            ).fetchone()
+            return dict(zip(wanted, row)) if row is not None else None
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
 
 
 # ---------------------------------------------------------- session mapping
@@ -411,6 +458,66 @@ def normalize_completed_item(item):
     return {"type": itype or "unknown"}
 
 
+def normalize_path(path):
+    try:
+        return str(Path(path).expanduser().resolve())
+    except OSError:
+        return os.path.normpath(str(path))
+
+
+def resolve_or_create_project(rpc, cwd):
+    """Match cwd to an existing Codex project, or create one (best-effort)."""
+    target = normalize_path(cwd)
+    projects = []
+    cursor = None
+    seen_cursors = set()
+    try:
+        while True:
+            params = {"limit": 100}
+            if cursor is not None:
+                params["cursor"] = cursor
+            res = rpc("project/list", params)
+            projects.extend(res.get("data") or [])
+            cursor = res.get("nextCursor")
+            if not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+    except RuntimeError:
+        return None
+
+    best_id = None
+    best_len = -1
+    for project in projects:
+        pid = project.get("id")
+        if not pid:
+            continue
+        for root in project.get("roots") or []:
+            raw = root.get("path") if isinstance(root, dict) else None
+            if not raw:
+                continue
+            norm_root = normalize_path(raw)
+            if norm_root == target:
+                return pid
+            prefix = norm_root.rstrip("/") + "/"
+            if target.startswith(prefix) and len(norm_root) > best_len:
+                best_id = pid
+                best_len = len(norm_root)
+    if best_id:
+        return best_id
+
+    name = Path(target).name or target
+    key = "antigravity2codex:" + hashlib.sha256(target.encode("utf-8")).hexdigest()[:32]
+    try:
+        created = rpc("project/create", {
+            "idempotencyKey": key,
+            "name": name,
+            "roots": [{"path": target}],
+        })
+        return (created.get("project") or {}).get("id")
+    except RuntimeError:
+        return None
+
+
 def cmd_run_job(args):
     """Internal detached worker speaking codex app-server JSON-RPC over stdio."""
     job = Path(args.job_dir)
@@ -505,7 +612,8 @@ def cmd_run_job(args):
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
             )
             rpc("initialize", {
-                "clientInfo": {"name": "antigravity2codex", "title": "Antigravity", "version": "1.0.0"}
+                "clientInfo": DESKTOP_CLIENT,
+                "capabilities": {"experimentalApi": True},
             })
             write_msg({"method": "initialized"})
 
@@ -517,7 +625,15 @@ def cmd_run_job(args):
                     resume_params["sandbox"] = spec["sandbox"]
                 if spec.get("model"):
                     resume_params["model"] = spec["model"]
-                res = rpc("thread/resume", resume_params)
+                try:
+                    res = rpc("thread/resume", resume_params)
+                except RuntimeError as exc:
+                    if "already has an active writer" in str(exc):
+                        raise RuntimeError(
+                            f"Codex 线程 {thread_id} 当前正被另一个进程占用写入锁（通常是 ChatGPT 桌面版正打开该线程，"
+                            "already has an active writer）。请在桌面版切离该线程后重试，或加 --new 另开新线程。"
+                        ) from exc
+                    raise
                 thread_id = (res.get("thread") or {}).get("id") or thread_id
             else:
                 start_params = {
@@ -528,7 +644,16 @@ def cmd_run_job(args):
                 }
                 if spec.get("model"):
                     start_params["model"] = spec["model"]
-                res = rpc("thread/start", start_params)
+                project_id = resolve_or_create_project(rpc, spec["cwd"])
+                if project_id:
+                    start_params["projectId"] = project_id
+                try:
+                    res = rpc("thread/start", start_params)
+                except RuntimeError:
+                    if "projectId" not in start_params:
+                        raise
+                    start_params.pop("projectId", None)
+                    res = rpc("thread/start", start_params)
                 thread_id = (res.get("thread") or {}).get("id")
                 if not thread_id:
                     raise RuntimeError("thread/start 未返回线程 ID。")
@@ -601,12 +726,15 @@ def cmd_run_job(args):
                 except OSError:
                     pass
                 if process.poll() is None:
-                    process.terminate()
                     try:
-                        process.wait(timeout=5)
+                        process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=5)
 
 
 # --------------------------------------------------------------- commands
@@ -636,6 +764,13 @@ def cmd_send(args):
     thread = args.thread or (session or {}).get("thread_id")
     if thread and not THREAD.fullmatch(thread):
         raise ValueError(f"Codex 线程 ID 无效：{thread}")
+    if thread and not args.thread:
+        info = thread_db_info(home, thread)
+        if info and (info.get("source") == "exec" or info.get("archived")):
+            reason = "已归档" if info.get("archived") else "旧版 codex exec 线程（桌面版不显示）"
+            print(f"原绑定线程 {thread} 为{reason}，已自动改开新的可见线程。",
+                  file=sys.stderr, flush=True)
+            thread = None
     if thread:
         busy = running_job_for(thread)
         if busy:
@@ -776,13 +911,21 @@ def cmd_context(args):
     conversation = conversation_id(args)
     home, override, source = codex_home()
     session = load_session(conversation, cwd)
-    print(json.dumps({
+    tid = (session or {}).get("thread_id")
+    info = thread_db_info(home, tid) if tid else None
+    payload = {
         "antigravity_conversation": conversation, "cwd": cwd,
         "codex_cli": codex_bin(), "codex_home": str(home), "codex_home_source": source,
         "home_override": override,
-        "codex_thread": thread_link((session or {}).get("thread_id")),
+        "codex_thread": thread_link(tid),
         "sandbox": (session or {}).get("sandbox"), "last_ticket": (session or {}).get("last_ticket"),
-    }, ensure_ascii=False, indent=2))
+    }
+    if info is not None:
+        payload["thread_source_kind"] = info.get("source")
+        payload["thread_originator"] = info.get("originator")
+        payload["thread_project_id"] = info.get("project_id")
+        payload["desktop_visible"] = bool(info.get("source") != "exec" and not info.get("archived"))
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
